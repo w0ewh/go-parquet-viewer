@@ -2,12 +2,15 @@
 
 A Terminal User Interface (TUI) tool for viewing Parquet files, built with Go and Bubble Tea.
 
+> **⚠️ AI-Generated Code Disclaimer:** Much of the code in this project was generated with the assistance of AI. This is an experimental game project created for learning and entertainment purposes.
+
 ## Features
 
 - 📋 **Schema View**: Display column names and types
 - 📊 **Data View**: Browse data in a paginated table format
+- 🔎 **Search**: Search for specific values across columns
+- 🧹 **Filter**: Filter rows based on column values and conditions
 - ⌨️ **Keyboard Navigation**: Intuitive keybindings for easy navigation
-- 🎨 **Beautiful TUI**: Clean, modern interface using Bubble Tea
 
 ## Installation
 
@@ -43,6 +46,9 @@ parquet-viewer path/to/your/file.parquet
 
 - **↑/↓** or **k/j**: Navigate up/down in the table
 - **←/→** or **h/l** or **p/n**: Previous/next page (in data view)
+- **←/→** or **h/l** or **p/n**: Previous/next page (in data view)
+- **/**: Search (in data view)
+- **f**: Filter rows in format `Column:Value` (in data view)
 - **Tab**: Toggle between schema view and data view
 - **q** or **Ctrl+C**: Quit
 
@@ -96,7 +102,7 @@ Potential features to add:
 
 ## License
 
-MIT License
+GPLv3 License
 
 ## Contributing
 

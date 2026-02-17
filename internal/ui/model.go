@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/table"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/w0ewh/go-parquet-viewer/internal/reader"
@@ -22,6 +23,20 @@ const (
 	dataView
 )
 
+type inputMode int
+
+const (
+	inputNone inputMode = iota
+	inputSearch
+	inputFilter
+)
+
+// columnFilter represents a column-specific filter
+type columnFilter struct {
+	Column string
+	Value  string
+}
+
 // Model represents the application state
 type Model struct {
 	parquetReader *reader.ParquetReader
@@ -34,16 +49,28 @@ type Model struct {
 	filePath      string
 	termWidth     int
 	termHeight    int
+
+	// Search and filter state
+	allRows      []map[string]any
+	filteredRows []map[string]any
+	searchInput  textinput.Model
+	filterInput  textinput.Model
+	searchQuery  string
+	filters      []columnFilter
+	inputMode    inputMode
 }
 
 // keyMap defines keyboard shortcuts
 type keyMap struct {
-	Up       key.Binding
-	Down     key.Binding
-	NextPage key.Binding
-	PrevPage key.Binding
-	Toggle   key.Binding
-	Quit     key.Binding
+	Up         key.Binding
+	Down       key.Binding
+	NextPage   key.Binding
+	PrevPage   key.Binding
+	Toggle     key.Binding
+	Search     key.Binding
+	Filter     key.Binding
+	ClearQuery key.Binding
+	Quit       key.Binding
 }
 
 var keys = keyMap{
@@ -67,6 +94,18 @@ var keys = keyMap{
 		key.WithKeys("tab"),
 		key.WithHelp("tab", "toggle schema/data"),
 	),
+	Search: key.NewBinding(
+		key.WithKeys("/"),
+		key.WithHelp("/", "search"),
+	),
+	Filter: key.NewBinding(
+		key.WithKeys("f"),
+		key.WithHelp("f", "filter"),
+	),
+	ClearQuery: key.NewBinding(
+		key.WithKeys("c"),
+		key.WithHelp("c", "clear filters"),
+	),
 	Quit: key.NewBinding(
 		key.WithKeys("q", "ctrl+c"),
 		key.WithHelp("q", "quit"),
@@ -80,6 +119,13 @@ func NewModel(filePath string) (*Model, error) {
 		return nil, err
 	}
 
+	// Load all rows into memory for searching and filtering
+	allRows, err := pr.ReadAllRows()
+	if err != nil {
+		pr.Close()
+		return nil, err
+	}
+
 	totalPages := int(pr.NumRows) / pageSize
 	if int(pr.NumRows)%pageSize != 0 {
 		totalPages++
@@ -88,6 +134,18 @@ func NewModel(filePath string) (*Model, error) {
 		totalPages = 1
 	}
 
+	// Initialize search input
+	searchInput := textinput.New()
+	searchInput.Placeholder = "Search all columns..."
+	searchInput.CharLimit = 100
+	searchInput.Width = 50
+
+	// Initialize filter input
+	filterInput := textinput.New()
+	filterInput.Placeholder = "column:value"
+	filterInput.CharLimit = 100
+	filterInput.Width = 50
+
 	m := &Model{
 		parquetReader: pr,
 		currentPage:   0,
@@ -95,6 +153,13 @@ func NewModel(filePath string) (*Model, error) {
 		mode:          dataView,
 		ready:         true,
 		filePath:      filePath,
+		allRows:       allRows,
+		filteredRows:  allRows,
+		searchInput:   searchInput,
+		filterInput:   filterInput,
+		searchQuery:   "",
+		filters:       []columnFilter{},
+		inputMode:     inputNone,
 	}
 
 	// Initialize table
@@ -117,10 +182,76 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// Handle input mode (search/filter)
+		if m.inputMode != inputNone {
+			switch msg.String() {
+			case "enter":
+				// Apply the input
+				switch m.inputMode {
+				case inputSearch:
+					m.searchQuery = m.searchInput.Value()
+					m.searchInput.SetValue("")
+				case inputFilter:
+					if filter, ok := parseColumnFilter(m.filterInput.Value()); ok {
+						m.filters = append(m.filters, filter)
+					}
+					m.filterInput.SetValue("")
+				}
+				m.inputMode = inputNone
+				m.applyFilters()
+				m.updateTable()
+				return m, nil
+
+			case "esc":
+				// Cancel input
+				m.inputMode = inputNone
+				m.searchInput.SetValue("")
+				m.filterInput.SetValue("")
+				return m, nil
+
+			default:
+				// Forward to the active text input
+				var cmd tea.Cmd
+				switch m.inputMode {
+				case inputSearch:
+					m.searchInput, cmd = m.searchInput.Update(msg)
+				case inputFilter:
+					m.filterInput, cmd = m.filterInput.Update(msg)
+				}
+				return m, cmd
+			}
+		}
+
+		// Normal mode key handling
 		switch {
 		case key.Matches(msg, keys.Quit):
 			m.parquetReader.Close()
 			return m, tea.Quit
+
+		case key.Matches(msg, keys.Search):
+			if m.mode == dataView {
+				m.inputMode = inputSearch
+				m.searchInput.Focus()
+				return m, textinput.Blink
+			}
+			return m, nil
+
+		case key.Matches(msg, keys.Filter):
+			if m.mode == dataView {
+				m.inputMode = inputFilter
+				m.filterInput.Focus()
+				return m, textinput.Blink
+			}
+			return m, nil
+
+		case key.Matches(msg, keys.ClearQuery):
+			if m.searchQuery != "" || len(m.filters) > 0 {
+				m.searchQuery = ""
+				m.filters = []columnFilter{}
+				m.applyFilters()
+				m.updateTable()
+			}
+			return m, nil
 
 		case key.Matches(msg, keys.Toggle):
 			if m.mode == schemaView {
@@ -166,16 +297,22 @@ func (m *Model) updateTable() {
 func (m *Model) buildSchemaTable() {
 	columns := []table.Column{
 		{Title: "#", Width: 5},
-		{Title: "Column Name", Width: 40},
-		{Title: "Type", Width: 20},
+		{Title: "Column Name", Width: 30},
+		{Title: "Physical Type", Width: 15},
+		{Title: "Logical Type", Width: 20},
 	}
 
 	rows := []table.Row{}
 	for i, field := range m.parquetReader.Schema {
+		logicalType := field.ConvertedType
+		if logicalType == "" {
+			logicalType = "-"
+		}
 		rows = append(rows, table.Row{
 			fmt.Sprintf("%d", i+1),
 			field.Name,
 			field.Type,
+			logicalType,
 		})
 	}
 
@@ -205,22 +342,27 @@ func (m *Model) buildDataTable() {
 		})
 	}
 
-	// Read current page of data
-	offset := int64(m.currentPage * pageSize)
-	data, err := m.parquetReader.ReadRows(offset, pageSize)
-	if err != nil {
-		m.err = err
-		return
+	// Get current page of filtered data
+	offset := m.currentPage * pageSize
+	endIdx := offset + pageSize
+	if endIdx > len(m.filteredRows) {
+		endIdx = len(m.filteredRows)
+	}
+
+	var data []map[string]any
+	if offset < len(m.filteredRows) {
+		data = m.filteredRows[offset:endIdx]
 	}
 
 	// Build rows
 	rows := []table.Row{}
 	for i, rowData := range data {
-		row := table.Row{fmt.Sprintf("%d", offset+int64(i)+1)}
+		row := table.Row{fmt.Sprintf("%d", offset+i+1)}
 
 		for _, field := range m.parquetReader.Schema {
 			value := rowData[field.Name]
-			row = append(row, fmt.Sprintf("%v", value))
+			// Use FormatValue to handle date/time formatting
+			row = append(row, reader.FormatValue(field, value))
 		}
 
 		rows = append(rows, row)
@@ -245,6 +387,85 @@ func (m *Model) tableHeight() int {
 		return max(m.termHeight-10, 5)
 	}
 	return pageSize
+}
+
+// applyFilters applies search and column filters to the data
+func (m *Model) applyFilters() {
+	m.filteredRows = m.allRows
+
+	// Apply column filters
+	for _, filter := range m.filters {
+		filtered := make([]map[string]any, 0)
+		filterValueLower := strings.ToLower(filter.Value)
+
+		for _, row := range m.filteredRows {
+			if val, ok := row[filter.Column]; ok {
+				// Format the value using the schema field
+				var formattedVal string
+				for _, field := range m.parquetReader.Schema {
+					if field.Name == filter.Column {
+						formattedVal = reader.FormatValue(field, val)
+						break
+					}
+				}
+				if formattedVal == "" {
+					formattedVal = fmt.Sprintf("%v", val)
+				}
+
+				if strings.Contains(strings.ToLower(formattedVal), filterValueLower) {
+					filtered = append(filtered, row)
+				}
+			}
+		}
+		m.filteredRows = filtered
+	}
+
+	// Apply search query (searches all columns)
+	if m.searchQuery != "" {
+		searchLower := strings.ToLower(m.searchQuery)
+		filtered := make([]map[string]any, 0)
+
+		for _, row := range m.filteredRows {
+			match := false
+			for _, field := range m.parquetReader.Schema {
+				val := row[field.Name]
+				formattedVal := reader.FormatValue(field, val)
+				if strings.Contains(strings.ToLower(formattedVal), searchLower) {
+					match = true
+					break
+				}
+			}
+			if match {
+				filtered = append(filtered, row)
+			}
+		}
+		m.filteredRows = filtered
+	}
+
+	// Recalculate pagination
+	numRows := len(m.filteredRows)
+	m.totalPages = numRows / pageSize
+	if numRows%pageSize != 0 {
+		m.totalPages++
+	}
+	if m.totalPages == 0 {
+		m.totalPages = 1
+	}
+
+	// Reset to first page
+	m.currentPage = 0
+}
+
+// parseColumnFilter parses a "column:value" filter string
+func parseColumnFilter(input string) (columnFilter, bool) {
+	parts := strings.SplitN(input, ":", 2)
+	if len(parts) != 2 {
+		return columnFilter{}, false
+	}
+	return columnFilter{
+		Column: strings.TrimSpace(parts[0]),
+		Value:  strings.TrimSpace(parts[1]),
+	}, true
 }
 
 // applyTableStyles applies consistent styling to the table
@@ -300,14 +521,56 @@ func (m *Model) View() string {
 	if m.mode == schemaView {
 		b.WriteString(modeStyle.Render("📋 Schema View"))
 	} else {
-		b.WriteString(modeStyle.Render(fmt.Sprintf("📊 Data View - Page %d/%d", m.currentPage+1, m.totalPages)))
+		pageInfo := fmt.Sprintf("📊 Data View - Page %d/%d", m.currentPage+1, m.totalPages)
+		if len(m.filteredRows) < len(m.allRows) {
+			pageInfo += fmt.Sprintf(" (%d of %d rows)", len(m.filteredRows), len(m.allRows))
+		}
+		b.WriteString(modeStyle.Render(pageInfo))
 	}
-	b.WriteString("\n\n")
+	b.WriteString("\n")
+
+	// Active filters/search status
+	if m.searchQuery != "" || len(m.filters) > 0 {
+		filterStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("214")).
+			Italic(true)
+
+		var status []string
+		if m.searchQuery != "" {
+			status = append(status, fmt.Sprintf("Search: '%s'", m.searchQuery))
+		}
+		for _, f := range m.filters {
+			status = append(status, fmt.Sprintf("Filter: %s=%s", f.Column, f.Value))
+		}
+
+		b.WriteString(filterStyle.Render(strings.Join(status, " | ")))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
 
 	// Table
 	tv := m.table.View()
 	b.WriteString(tv)
 	b.WriteString("\n\n")
+
+	// Input fields (when in input mode)
+	if m.inputMode == inputSearch {
+		inputStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("205"))
+		b.WriteString(inputStyle.Render("Search: "))
+		b.WriteString(m.searchInput.View())
+		b.WriteString("\n")
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Press Enter to search, Esc to cancel"))
+		b.WriteString("\n")
+	} else if m.inputMode == inputFilter {
+		inputStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("205"))
+		b.WriteString(inputStyle.Render("Filter (column:value): "))
+		b.WriteString(m.filterInput.View())
+		b.WriteString("\n")
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Press Enter to apply, Esc to cancel"))
+		b.WriteString("\n")
+	}
 
 	// Help
 	helpStyle := lipgloss.NewStyle().
@@ -318,7 +581,11 @@ func (m *Model) View() string {
 	}
 
 	if m.mode == dataView {
-		help = append(help, "←/→: prev/next page")
+		help = append(help, "←/→: page")
+		help = append(help, "/: search", "f: filter")
+		if m.searchQuery != "" || len(m.filters) > 0 {
+			help = append(help, "c: clear")
+		}
 	}
 
 	help = append(help, "tab: toggle view", "q: quit")

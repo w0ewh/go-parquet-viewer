@@ -220,6 +220,105 @@ func TestSchemaField(t *testing.T) {
 	assert.Equal(t, "test_field", field.Name)
 	assert.Equal(t, "INT32", field.Type)
 }
+
+func TestFormatValue_TimestampMillis(t *testing.T) {
+	field := SchemaField{
+		Name:          "timestamp",
+		Type:          "INT64",
+		ConvertedType: "TIMESTAMP_MILLIS",
+		IsTimestamp:   true,
+	}
+
+	// 1609459200000 = 2021-01-01T00:00:00Z in milliseconds
+	value := int64(1609459200000)
+	formatted := FormatValue(field, value)
+
+	assert.Equal(t, "2021-01-01T00:00:00Z", formatted)
+}
+
+func TestFormatValue_TimestampMicros(t *testing.T) {
+	field := SchemaField{
+		Name:          "timestamp",
+		Type:          "INT64",
+		ConvertedType: "TIMESTAMP_MICROS",
+		IsTimestamp:   true,
+	}
+
+	// 1609459200000000 = 2021-01-01T00:00:00Z in microseconds
+	value := int64(1609459200000000)
+	formatted := FormatValue(field, value)
+
+	assert.Equal(t, "2021-01-01T00:00:00Z", formatted)
+}
+
+func TestFormatValue_Date(t *testing.T) {
+	field := SchemaField{
+		Name:          "date",
+		Type:          "INT32",
+		ConvertedType: "DATE",
+		IsDate:        true,
+	}
+
+	// 18628 = 2021-01-01 (days since epoch)
+	value := int32(18628)
+	formatted := FormatValue(field, value)
+
+	assert.Equal(t, "2021-01-01", formatted)
+}
+
+func TestFormatValue_PlainValues(t *testing.T) {
+	field := SchemaField{
+		Name: "name",
+		Type: "BYTE_ARRAY",
+	}
+
+	value := "test string"
+	formatted := FormatValue(field, value)
+
+	assert.Equal(t, "test string", formatted)
+}
+
+func TestFormatValue_NilValue(t *testing.T) {
+	field := SchemaField{
+		Name: "test",
+		Type: "INT32",
+	}
+
+	formatted := FormatValue(field, nil)
+	assert.Equal(t, "", formatted)
+}
+
+func TestReadAllRows(t *testing.T) {
+	pr, err := NewParquetReader(testParquetFile)
+	assert.NoError(t, err)
+	assert.NotNil(t, pr)
+	defer pr.Close()
+
+	allRows, err := pr.ReadAllRows()
+	assert.NoError(t, err)
+	assert.Equal(t, int(pr.NumRows), len(allRows))
+
+	// Verify each row has data
+	for i, row := range allRows {
+		assert.NotNil(t, row, "row %d should not be nil", i)
+		assert.NotEmpty(t, row, "row %d should not be empty", i)
+	}
+}
+
+func TestSchemaField_WithConvertedType(t *testing.T) {
+	pr, err := NewParquetReader(testParquetFile)
+	assert.NoError(t, err)
+	assert.NotNil(t, pr)
+	defer pr.Close()
+
+	// Verify schema fields have the necessary metadata
+	for i, field := range pr.Schema {
+		assert.NotEmpty(t, field.Name, "field %d should have a name", i)
+		assert.NotEmpty(t, field.Type, "field %d should have a type", i)
+		// ConvertedType may be empty for plain types
+	}
+}
+
 func TestParquetReader_ReadRows_Diagnostic(t *testing.T) {
 	pr, err := NewParquetReader(testParquetFile)
 	assert.NoError(t, err)
