@@ -58,6 +58,9 @@ type Model struct {
 	searchQuery  string
 	filters      []columnFilter
 	inputMode    inputMode
+
+	// Horizontal column scrolling
+	colOffset int
 }
 
 // keyMap defines keyboard shortcuts
@@ -66,6 +69,8 @@ type keyMap struct {
 	Down       key.Binding
 	NextPage   key.Binding
 	PrevPage   key.Binding
+	ColRight   key.Binding
+	ColLeft    key.Binding
 	Toggle     key.Binding
 	Search     key.Binding
 	Filter     key.Binding
@@ -89,6 +94,14 @@ var keys = keyMap{
 	PrevPage: key.NewBinding(
 		key.WithKeys("left", "h", "p", "pgup"),
 		key.WithHelp("←/h/p", "prev page"),
+	),
+	ColRight: key.NewBinding(
+		key.WithKeys("]"),
+		key.WithHelp("]", "scroll cols right"),
+	),
+	ColLeft: key.NewBinding(
+		key.WithKeys("["),
+		key.WithHelp("[", "scroll cols left"),
 	),
 	Toggle: key.NewBinding(
 		key.WithKeys("tab"),
@@ -253,11 +266,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
+		case key.Matches(msg, keys.ColRight):
+			if m.mode == dataView {
+				maxOffset := max(0, len(m.parquetReader.Schema)-1)
+				if m.colOffset < maxOffset {
+					m.colOffset++
+					m.updateTable()
+				}
+			}
+			return m, nil
+
+		case key.Matches(msg, keys.ColLeft):
+			if m.mode == dataView && m.colOffset > 0 {
+				m.colOffset--
+				m.updateTable()
+			}
+			return m, nil
+
 		case key.Matches(msg, keys.Toggle):
 			if m.mode == schemaView {
 				m.mode = dataView
 			} else {
 				m.mode = schemaView
+				m.colOffset = 0
 			}
 			m.updateTable()
 			return m, nil
@@ -329,13 +360,44 @@ func (m *Model) buildSchemaTable() {
 	m.applyTableStyles()
 }
 
+// visibleSchemaFields returns the subset of schema fields visible given colOffset and terminal width.
+func (m *Model) visibleSchemaFields() ([]reader.SchemaField, int, int) {
+	schema := m.parquetReader.Schema
+	total := len(schema)
+	if total == 0 {
+		return nil, 0, 0
+	}
+
+	// Clamp colOffset
+	if m.colOffset >= total {
+		m.colOffset = total - 1
+	}
+
+	// Determine how many columns fit: available width minus # col (6) minus borders
+	colWidth := 15
+	availWidth := m.termWidth - 6 - 4 // 4 for outer borders/padding
+	if availWidth <= 0 {
+		availWidth = colWidth * 3 // fallback when size not yet known
+	}
+	maxVisible := max(1, availWidth/(colWidth+1))
+
+	end := m.colOffset + maxVisible
+	if end > total {
+		end = total
+	}
+
+	return schema[m.colOffset:end], m.colOffset + 1, end
+}
+
 // buildDataTable builds the data view table
 func (m *Model) buildDataTable() {
-	// Build columns from schema
+	visibleFields, _, _ := m.visibleSchemaFields()
+
+	// Build columns from visible schema fields
 	columns := []table.Column{}
 	columns = append(columns, table.Column{Title: "#", Width: 6})
 
-	for _, field := range m.parquetReader.Schema {
+	for _, field := range visibleFields {
 		columns = append(columns, table.Column{
 			Title: field.Name,
 			Width: 15,
@@ -359,7 +421,7 @@ func (m *Model) buildDataTable() {
 	for i, rowData := range data {
 		row := table.Row{fmt.Sprintf("%d", offset+i+1)}
 
-		for _, field := range m.parquetReader.Schema {
+		for _, field := range visibleFields {
 			value := rowData[field.Name]
 			// Use FormatValue to handle date/time formatting
 			row = append(row, reader.FormatValue(field, value))
@@ -525,6 +587,13 @@ func (m *Model) View() string {
 		if len(m.filteredRows) < len(m.allRows) {
 			pageInfo += fmt.Sprintf(" (%d of %d rows)", len(m.filteredRows), len(m.allRows))
 		}
+		_, colStart, colEnd := m.visibleSchemaFields()
+		totalCols := len(m.parquetReader.Schema)
+		if totalCols > 0 && colEnd < totalCols {
+			pageInfo += fmt.Sprintf(" | cols %d-%d of %d", colStart, colEnd, totalCols)
+		} else if totalCols > 0 && colStart > 1 {
+			pageInfo += fmt.Sprintf(" | cols %d-%d of %d", colStart, colEnd, totalCols)
+		}
 		b.WriteString(modeStyle.Render(pageInfo))
 	}
 	b.WriteString("\n")
@@ -582,6 +651,12 @@ func (m *Model) View() string {
 
 	if m.mode == dataView {
 		help = append(help, "←/→: page")
+		if len(m.parquetReader.Schema) > 1 {
+			_, colStart, colEnd := m.visibleSchemaFields()
+			if colEnd-colStart+1 < len(m.parquetReader.Schema) {
+				help = append(help, "[/]: scroll cols")
+			}
+		}
 		help = append(help, "/: search", "f: filter")
 		if m.searchQuery != "" || len(m.filters) > 0 {
 			help = append(help, "c: clear")
