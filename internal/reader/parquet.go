@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +12,19 @@ import (
 	"github.com/xitongsys/parquet-go/parquet"
 	"github.com/xitongsys/parquet-go/reader"
 	"github.com/xitongsys/parquet-go/source"
+)
+
+type ConvertedType string
+
+const (
+	ConvertedType_TIMESTAMP        ConvertedType = "TIMESTAMP"
+	ConvertedType_TIMESTAMP_MILLIS ConvertedType = "TIMESTAMP_MILLIS"
+	ConvertedType_TIMESTAMP_MICROS ConvertedType = "TIMESTAMP_MICROS"
+	ConvertedType_DATE             ConvertedType = "DATE"
+	ConvertedType_TIME             ConvertedType = "TIME"
+	ConvertedType_TIME_MILLIS      ConvertedType = "TIME_MILLIS"
+	ConvertedType_TIME_MICROS      ConvertedType = "TIME_MICROS"
+	ConvertedType_INT96_TIMESTAMP  ConvertedType = "INT96_TIMESTAMP"
 )
 
 // ParquetReader wraps parquet file reading functionality
@@ -25,11 +39,52 @@ type ParquetReader struct {
 
 // SchemaField represents a field in the parquet schema
 type SchemaField struct {
-	Name          string
-	Type          string // Physical type (e.g., "INT64", "BYTE_ARRAY")
-	ConvertedType string // Logical type (e.g., "TIMESTAMP_MILLIS", "DATE")
-	IsTimestamp   bool   // True if this is a timestamp column
-	IsDate        bool   // True if this is a date column
+	Name          string        // Display name (decoded, e.g. "Trip ID")
+	InName        string        // Internal/encoded name used as map key (e.g. "Trip32ID")
+	Type          parquet.Type  // Physical type (e.g., "INT64", "BYTE_ARRAY")
+	ConvertedType ConvertedType // Logical type (e.g., "TIMESTAMP_MILLIS", "DATE")
+}
+
+// decodeColumnName reverses parquet-go's StringToVariableName encoding:
+// digit sequences surrounded by non-digit characters are replaced with the
+// corresponding ASCII character when they map to a printable non-alphanumeric char.
+// e.g. "Trip32ID" → "Trip ID", "A45B" → "A-B".
+func decodeColumnName(name string) string {
+	var result strings.Builder
+	i := 0
+	for i < len(name) {
+		if name[i] >= '0' && name[i] <= '9' {
+			// Collect the full digit run
+			j := i
+			for j < len(name) && name[j] >= '0' && name[j] <= '9' {
+				j++
+			}
+			digits := name[i:j]
+			// Only decode when the run is preceded AND followed by a non-digit
+			// character (i.e. it's embedded, not a trailing/leading numeric literal).
+			precededByNonDigit := i > 0
+			followedByNonDigit := j < len(name)
+			if precededByNonDigit && followedByNonDigit {
+				code, err := strconv.Atoi(digits)
+				if err == nil && code >= 32 && code <= 126 {
+					c := byte(code)
+					isAlphanumOrUnderscore := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+						(c >= '0' && c <= '9') || c == '_'
+					if !isAlphanumOrUnderscore {
+						result.WriteByte(c)
+						i = j
+						continue
+					}
+				}
+			}
+			result.WriteString(digits)
+			i = j
+		} else {
+			result.WriteByte(name[i])
+			i++
+		}
+	}
+	return result.String()
 }
 
 // NewParquetReader creates a new parquet reader
@@ -66,50 +121,55 @@ func extractSchema(pr *reader.ParquetReader) []SchemaField {
 	for _, item := range schemaHandler.SchemaElements {
 		if item.GetNumChildren() == 0 { // Leaf nodes only
 			field := SchemaField{
-				Name: item.GetName(),
-				Type: item.GetType().String(),
+				Name:   decodeColumnName(item.GetName()),
+				InName: item.GetName(),
+				Type:   item.GetType(),
 			}
 
-			// Detect date/time columns using ConvertedType (legacy)
-			if item.IsSetConvertedType() {
-				ct := item.GetConvertedType()
-				field.ConvertedType = ct.String()
-
-				switch ct {
-				case parquet.ConvertedType_TIMESTAMP_MILLIS,
-					parquet.ConvertedType_TIMESTAMP_MICROS:
-					field.IsTimestamp = true
-				case parquet.ConvertedType_DATE:
-					field.IsDate = true
-				}
-			}
-
-			// Detect date/time columns using LogicalType (modern)
+			// Detect date/time columns using LogicalType
 			if lt := item.GetLogicalType(); lt != nil {
 				if lt.IsSetTIMESTAMP() {
-					field.IsTimestamp = true
-					if field.ConvertedType == "" {
-						field.ConvertedType = "TIMESTAMP"
+					switch field.Type {
+					case parquet.Type_INT96:
+						field.ConvertedType = ConvertedType_INT96_TIMESTAMP
+					default:
+						// Determine millis vs micros from the timestamp unit
+						ts := lt.TIMESTAMP
+						if ts != nil && ts.Unit != nil {
+							if ts.Unit.IsSetMILLIS() {
+								field.ConvertedType = ConvertedType_TIMESTAMP_MILLIS
+							} else if ts.Unit.IsSetMICROS() {
+								field.ConvertedType = ConvertedType_TIMESTAMP_MICROS
+							} else {
+								field.ConvertedType = ConvertedType_TIMESTAMP
+							}
+						} else {
+							field.ConvertedType = ConvertedType_TIMESTAMP
+						}
 					}
 				} else if lt.IsSetDATE() {
-					field.IsDate = true
-					if field.ConvertedType == "" {
-						field.ConvertedType = "DATE"
-					}
+					field.ConvertedType = ConvertedType_DATE
 				} else if lt.IsSetTIME() {
-					field.IsTimestamp = true
-					if field.ConvertedType == "" {
-						field.ConvertedType = "TIME"
-					}
+					field.ConvertedType = ConvertedType_TIME
 				}
 			}
-
-			// INT96 is legacy Hive/Spark timestamp format
-			if item.GetType() == parquet.Type_INT96 {
-				field.IsTimestamp = true
-				if field.ConvertedType == "" {
-					field.ConvertedType = "INT96_TIMESTAMP"
+			// Fall back to ConvertedType (legacy metadata) when LogicalType is absent
+			if field.ConvertedType == "" {
+				switch item.GetConvertedType() {
+				case parquet.ConvertedType_TIMESTAMP_MILLIS:
+					field.ConvertedType = ConvertedType_TIMESTAMP_MILLIS
+				case parquet.ConvertedType_TIMESTAMP_MICROS:
+					field.ConvertedType = ConvertedType_TIMESTAMP_MICROS
+				case parquet.ConvertedType_DATE:
+					field.ConvertedType = ConvertedType_DATE
+				case parquet.ConvertedType_TIME_MILLIS:
+					field.ConvertedType = ConvertedType_TIME_MILLIS
+				case parquet.ConvertedType_TIME_MICROS:
+					field.ConvertedType = ConvertedType_TIME_MICROS
 				}
+			}
+			if field.Type == parquet.Type_INT96 && field.ConvertedType == "" {
+				field.ConvertedType = ConvertedType_INT96_TIMESTAMP
 			}
 
 			fields = append(fields, field)
@@ -132,13 +192,7 @@ func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error)
 	}
 
 	// Create a fresh reader for this read operation to ensure we start from the beginning
-	fr, err := local.NewLocalFileReader(pr.filePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer fr.Close()
-
-	tempReader, err := reader.NewParquetReader(fr, nil, 4)
+	tempReader, err := reader.NewParquetReader(pr.fileReader, nil, 4)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create parquet reader: %w", err)
 	}
@@ -169,23 +223,8 @@ func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error)
 			// Iterate through struct fields
 			for j := 0; j < val.NumField(); j++ {
 				field := typ.Field(j)
-				fieldValue := val.Field(j)
-
-				// Get the parquet field name from the struct tag
-				parquetTag := field.Tag.Get("parquet")
 				fieldName := field.Name
-
-				// Parse the parquet tag to get the name
-				if parquetTag != "" {
-					parts := strings.SplitSeq(parquetTag, ",")
-					for part := range parts {
-						part = strings.TrimSpace(part)
-						if after, ok := strings.CutPrefix(part, "name="); ok {
-							fieldName = after
-							break
-						}
-					}
-				}
+				fieldValue := val.Field(j)
 
 				// Dereference pointers to get actual values
 				actualValue := fieldValue
@@ -232,67 +271,71 @@ func FormatValue(field SchemaField, value any) string {
 	}
 
 	// Handle timestamps
-	if field.IsTimestamp {
-		switch field.ConvertedType {
-		case "TIMESTAMP_MILLIS":
-			if v, ok := value.(int64); ok {
+	switch field.ConvertedType {
+	case ConvertedType_TIMESTAMP_MILLIS:
+		if v, ok := value.(int64); ok {
+			sec := v / 1000
+			nsec := (v % 1000) * 1000000
+			return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
+		}
+	case ConvertedType_TIMESTAMP_MICROS:
+		if v, ok := value.(int64); ok {
+			sec := v / 1000000
+			nsec := (v % 1000000) * 1000
+			return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
+		}
+	case ConvertedType_INT96_TIMESTAMP:
+		// INT96: 12 bytes = 8 bytes nanoseconds of day + 4 bytes Julian day number.
+		// ReadRows converts []byte to string, so accept both types.
+		var int96Bytes []byte
+		switch v := value.(type) {
+		case []byte:
+			int96Bytes = v
+		case string:
+			int96Bytes = []byte(v)
+		}
+		if len(int96Bytes) == 12 {
+			bytes := int96Bytes
+			// Convert bytes to nanoseconds and Julian day
+			nanos := int64(bytes[0]) | int64(bytes[1])<<8 | int64(bytes[2])<<16 |
+				int64(bytes[3])<<24 | int64(bytes[4])<<32 | int64(bytes[5])<<40 |
+				int64(bytes[6])<<48 | int64(bytes[7])<<56
+			julianDay := int64(bytes[8]) | int64(bytes[9])<<8 |
+				int64(bytes[10])<<16 | int64(bytes[11])<<24
+
+			// Convert Julian day to Unix timestamp (Jan 1, 1970 = Julian day 2440588)
+			unixDay := julianDay - 2440588
+			unixSec := unixDay * 86400
+			unixNsec := nanos
+
+			return time.Unix(unixSec, unixNsec).UTC().Format(time.RFC3339)
+		}
+	case ConvertedType_TIME:
+		if v, ok := value.(int32); ok {
+			// Time in milliseconds since midnight
+			sec := int64(v) / 1000
+			nsec := (int64(v) % 1000) * 1000000
+			return time.Unix(sec, nsec).UTC().Format("15:04:05.000")
+		}
+	case ConvertedType_TIME_MICROS:
+		if v, ok := value.(int64); ok {
+			// Time in microseconds since midnight
+			sec := v / 1000000
+			nsec := (v % 1000000) * 1000
+			return time.Unix(sec, nsec).UTC().Format("15:04:05.000000")
+		}
+	case ConvertedType_TIMESTAMP:
+		// Generic timestamp - try int64 first
+		if v, ok := value.(int64); ok {
+			// Assume milliseconds if > year 3000 in seconds
+			if v > 32503680000 {
 				sec := v / 1000
 				nsec := (v % 1000) * 1000000
 				return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
 			}
-		case "TIMESTAMP_MICROS":
-			if v, ok := value.(int64); ok {
-				sec := v / 1000000
-				nsec := (v % 1000000) * 1000
-				return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
-			}
-		case "INT96_TIMESTAMP":
-			// INT96: 12 bytes = 8 bytes nanoseconds of day + 4 bytes Julian day number
-			if bytes, ok := value.([]byte); ok && len(bytes) == 12 {
-				// Convert bytes to nanoseconds and Julian day
-				nanos := int64(bytes[0]) | int64(bytes[1])<<8 | int64(bytes[2])<<16 |
-					int64(bytes[3])<<24 | int64(bytes[4])<<32 | int64(bytes[5])<<40 |
-					int64(bytes[6])<<48 | int64(bytes[7])<<56
-				julianDay := int64(bytes[8]) | int64(bytes[9])<<8 |
-					int64(bytes[10])<<16 | int64(bytes[11])<<24
-
-				// Convert Julian day to Unix timestamp (Jan 1, 1970 = Julian day 2440588)
-				unixDay := julianDay - 2440588
-				unixSec := unixDay * 86400
-				unixNsec := nanos
-
-				return time.Unix(unixSec, unixNsec).UTC().Format(time.RFC3339)
-			}
-		case "TIME", "TIME_MILLIS":
-			if v, ok := value.(int32); ok {
-				// Time in milliseconds since midnight
-				sec := int64(v) / 1000
-				nsec := (int64(v) % 1000) * 1000000
-				return time.Unix(sec, nsec).UTC().Format("15:04:05.000")
-			}
-		case "TIME_MICROS":
-			if v, ok := value.(int64); ok {
-				// Time in microseconds since midnight
-				sec := v / 1000000
-				nsec := (v % 1000000) * 1000
-				return time.Unix(sec, nsec).UTC().Format("15:04:05.000000")
-			}
-		case "TIMESTAMP":
-			// Generic timestamp - try int64 first
-			if v, ok := value.(int64); ok {
-				// Assume milliseconds if > year 3000 in seconds
-				if v > 32503680000 {
-					sec := v / 1000
-					nsec := (v % 1000) * 1000000
-					return time.Unix(sec, nsec).UTC().Format(time.RFC3339)
-				}
-				return time.Unix(v, 0).UTC().Format(time.RFC3339)
-			}
+			return time.Unix(v, 0).UTC().Format(time.RFC3339)
 		}
-	}
-
-	// Handle dates
-	if field.IsDate {
+	case ConvertedType_DATE:
 		if v, ok := value.(int32); ok {
 			// Date is days since Unix epoch
 			unixSec := int64(v) * 86400

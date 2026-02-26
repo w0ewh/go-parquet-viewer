@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/xitongsys/parquet-go/parquet"
 )
 
 const testParquetFile = "../../data/example.parquet"
@@ -214,19 +215,18 @@ func TestParquetReader_MultipleReads(t *testing.T) {
 func TestSchemaField(t *testing.T) {
 	field := SchemaField{
 		Name: "test_field",
-		Type: "INT32",
+		Type: parquet.Type_INT32,
 	}
 
 	assert.Equal(t, "test_field", field.Name)
-	assert.Equal(t, "INT32", field.Type)
+	assert.Equal(t, parquet.Type_INT32, field.Type)
 }
 
 func TestFormatValue_TimestampMillis(t *testing.T) {
 	field := SchemaField{
 		Name:          "timestamp",
-		Type:          "INT64",
-		ConvertedType: "TIMESTAMP_MILLIS",
-		IsTimestamp:   true,
+		Type:          parquet.Type_INT64,
+		ConvertedType: ConvertedType_TIMESTAMP_MILLIS,
 	}
 
 	// 1609459200000 = 2021-01-01T00:00:00Z in milliseconds
@@ -239,9 +239,8 @@ func TestFormatValue_TimestampMillis(t *testing.T) {
 func TestFormatValue_TimestampMicros(t *testing.T) {
 	field := SchemaField{
 		Name:          "timestamp",
-		Type:          "INT64",
-		ConvertedType: "TIMESTAMP_MICROS",
-		IsTimestamp:   true,
+		Type:          parquet.Type_INT64,
+		ConvertedType: ConvertedType_TIMESTAMP_MICROS,
 	}
 
 	// 1609459200000000 = 2021-01-01T00:00:00Z in microseconds
@@ -254,9 +253,8 @@ func TestFormatValue_TimestampMicros(t *testing.T) {
 func TestFormatValue_Date(t *testing.T) {
 	field := SchemaField{
 		Name:          "date",
-		Type:          "INT32",
-		ConvertedType: "DATE",
-		IsDate:        true,
+		Type:          parquet.Type_INT32,
+		ConvertedType: ConvertedType_DATE,
 	}
 
 	// 18628 = 2021-01-01 (days since epoch)
@@ -269,7 +267,7 @@ func TestFormatValue_Date(t *testing.T) {
 func TestFormatValue_PlainValues(t *testing.T) {
 	field := SchemaField{
 		Name: "name",
-		Type: "BYTE_ARRAY",
+		Type: parquet.Type_BYTE_ARRAY,
 	}
 
 	value := "test string"
@@ -281,7 +279,7 @@ func TestFormatValue_PlainValues(t *testing.T) {
 func TestFormatValue_NilValue(t *testing.T) {
 	field := SchemaField{
 		Name: "test",
-		Type: "INT32",
+		Type: parquet.Type_INT32,
 	}
 
 	formatted := FormatValue(field, nil)

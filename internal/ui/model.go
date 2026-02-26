@@ -186,6 +186,13 @@ func (m *Model) Init() tea.Cmd {
 	return nil
 }
 
+func (m *Model) Close() {
+	if m.parquetReader != nil {
+		m.parquetReader.Close()
+	}
+
+}
+
 // Update handles messages
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -238,7 +245,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Normal mode key handling
 		switch {
 		case key.Matches(msg, keys.Quit):
-			m.parquetReader.Close()
+			m.Close()
 			return m, tea.Quit
 
 		case key.Matches(msg, keys.Search):
@@ -335,16 +342,67 @@ func (m *Model) buildSchemaTable() {
 
 	rows := []table.Row{}
 	for i, field := range m.parquetReader.Schema {
-		logicalType := field.ConvertedType
-		if logicalType == "" {
-			logicalType = "-"
-		}
+		// logicalType := field.ConvertedType
+		// if logicalType == "" {
+		// 	logicalType = "-"
+		// }
 		rows = append(rows, table.Row{
 			fmt.Sprintf("%d", i+1),
 			field.Name,
-			field.Type,
-			logicalType,
+			field.Type.String(),
+			string(field.ConvertedType),
 		})
+	}
+
+	m.table = table.New(
+		table.WithColumns(columns),
+		table.WithRows(rows),
+		table.WithFocused(true),
+		table.WithHeight(m.tableHeight()),
+	)
+
+	// Reset cursor to the top
+	m.table.SetCursor(0)
+
+	m.applyTableStyles()
+}
+
+// buildDataTable builds the data view table
+func (m *Model) buildDataTable() {
+	visibleFields, _, _ := m.visibleSchemaFields()
+
+	// Build columns from visible schema fields
+	columns := []table.Column{}
+	columns = append(columns, table.Column{Title: "#", Width: 6})
+
+	for _, field := range visibleFields {
+		columns = append(columns, table.Column{
+			Title: field.Name,
+			Width: 15,
+		})
+	}
+
+	// Get current page of filtered data
+	offset := m.currentPage * pageSize
+	endIdx := min(offset+pageSize, len(m.filteredRows))
+
+	var data []map[string]any
+	if offset < len(m.filteredRows) {
+		data = m.filteredRows[offset:endIdx]
+	}
+
+	// Build rows
+	rows := []table.Row{}
+	for i, rowData := range data {
+		row := table.Row{fmt.Sprintf("%d", offset+i+1)}
+
+		for _, field := range visibleFields {
+			value := rowData[field.InName]
+			// Use FormatValue to handle date/time formatting
+			row = append(row, reader.FormatValue(field, value))
+		}
+
+		rows = append(rows, row)
 	}
 
 	m.table = table.New(
@@ -381,66 +439,9 @@ func (m *Model) visibleSchemaFields() ([]reader.SchemaField, int, int) {
 	}
 	maxVisible := max(1, availWidth/(colWidth+1))
 
-	end := m.colOffset + maxVisible
-	if end > total {
-		end = total
-	}
+	end := min(m.colOffset+maxVisible, total)
 
 	return schema[m.colOffset:end], m.colOffset + 1, end
-}
-
-// buildDataTable builds the data view table
-func (m *Model) buildDataTable() {
-	visibleFields, _, _ := m.visibleSchemaFields()
-
-	// Build columns from visible schema fields
-	columns := []table.Column{}
-	columns = append(columns, table.Column{Title: "#", Width: 6})
-
-	for _, field := range visibleFields {
-		columns = append(columns, table.Column{
-			Title: field.Name,
-			Width: 15,
-		})
-	}
-
-	// Get current page of filtered data
-	offset := m.currentPage * pageSize
-	endIdx := offset + pageSize
-	if endIdx > len(m.filteredRows) {
-		endIdx = len(m.filteredRows)
-	}
-
-	var data []map[string]any
-	if offset < len(m.filteredRows) {
-		data = m.filteredRows[offset:endIdx]
-	}
-
-	// Build rows
-	rows := []table.Row{}
-	for i, rowData := range data {
-		row := table.Row{fmt.Sprintf("%d", offset+i+1)}
-
-		for _, field := range visibleFields {
-			value := rowData[field.Name]
-			// Use FormatValue to handle date/time formatting
-			row = append(row, reader.FormatValue(field, value))
-		}
-
-		rows = append(rows, row)
-	}
-
-	m.table = table.New(
-		table.WithColumns(columns),
-		table.WithRows(rows),
-		table.WithFocused(true),
-		table.WithHeight(m.tableHeight()),
-	)
-
-	// Reset cursor to the top
-	m.table.SetCursor(0)
-
-	m.applyTableStyles()
 }
 
 // tableHeight returns the appropriate table height based on terminal size
@@ -460,20 +461,25 @@ func (m *Model) applyFilters() {
 		filtered := make([]map[string]any, 0)
 		filterValueLower := strings.ToLower(filter.Value)
 
+		// Resolve the InName for the column the user typed (display name)
+		var matchField *reader.SchemaField
+		for i := range m.parquetReader.Schema {
+			if m.parquetReader.Schema[i].Name == filter.Column {
+				f := m.parquetReader.Schema[i]
+				matchField = &f
+				break
+			}
+		}
+		if matchField == nil {
+			continue // unknown column, skip
+		}
+
 		for _, row := range m.filteredRows {
-			if val, ok := row[filter.Column]; ok {
-				// Format the value using the schema field
-				var formattedVal string
-				for _, field := range m.parquetReader.Schema {
-					if field.Name == filter.Column {
-						formattedVal = reader.FormatValue(field, val)
-						break
-					}
-				}
+			if val, ok := row[matchField.InName]; ok {
+				formattedVal := reader.FormatValue(*matchField, val)
 				if formattedVal == "" {
 					formattedVal = fmt.Sprintf("%v", val)
 				}
-
 				if strings.Contains(strings.ToLower(formattedVal), filterValueLower) {
 					filtered = append(filtered, row)
 				}
@@ -490,7 +496,7 @@ func (m *Model) applyFilters() {
 		for _, row := range m.filteredRows {
 			match := false
 			for _, field := range m.parquetReader.Schema {
-				val := row[field.Name]
+				val := row[field.InName]
 				formattedVal := reader.FormatValue(field, val)
 				if strings.Contains(strings.ToLower(formattedVal), searchLower) {
 					match = true
@@ -623,7 +629,8 @@ func (m *Model) View() string {
 	b.WriteString("\n\n")
 
 	// Input fields (when in input mode)
-	if m.inputMode == inputSearch {
+	switch m.inputMode {
+	case inputSearch:
 		inputStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("205"))
 		b.WriteString(inputStyle.Render("Search: "))
@@ -631,7 +638,7 @@ func (m *Model) View() string {
 		b.WriteString("\n")
 		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render("Press Enter to search, Esc to cancel"))
 		b.WriteString("\n")
-	} else if m.inputMode == inputFilter {
+	case inputFilter:
 		inputStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("205"))
 		b.WriteString(inputStyle.Render("Filter (column:value): "))
