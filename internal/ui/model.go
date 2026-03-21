@@ -63,6 +63,9 @@ type Model struct {
 
 	// Horizontal column scrolling
 	colOffset int
+
+	// Expanded view state
+	expanded bool
 }
 
 // keyMap defines keyboard shortcuts
@@ -324,18 +327,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case key.Matches(msg, keys.TruncateToggle):
 			if m.mode == dataView {
-				// Toggle truncate mode for all columns
-				for i := range m.table.Columns() {
-					col := m.table.Columns()[i]
-					if col.Width > 0 {
-						if col.Width > m.colWidth {
-							col.Width = m.colWidth
-						} else {
-							col.Width = m.colWidth * 2
-						}
-						// m.table.SetColumns(i, col)
-					}
-				}
+				m.expanded = !m.expanded
 				m.updateTable()
 			}
 			return m, nil
@@ -404,6 +396,24 @@ func (m *Model) buildDataTable() {
 			Title: field.Name,
 			Width: m.colWidth,
 		})
+	}
+
+	// When expanded, size each column to its actual content
+	if m.expanded {
+		for i, field := range visibleFields {
+			maxLen := len(field.Name)
+			for _, row := range m.filteredRows {
+				val := reader.FormatValue(field, row[field.InName])
+				if len(val) > maxLen {
+					maxLen = len(val)
+				}
+			}
+			if maxLen < 100 {
+				// Expand horizontally to fit full content
+				columns[i+1].Width = maxLen + 2
+			}
+			// >= 100 chars: keep default width; full content shown in detail panel
+		}
 	}
 
 	// Get current page of filtered data
@@ -576,6 +586,53 @@ func (m *Model) updateTableSize(width, height int) {
 	m.termHeight = height
 }
 
+// renderDetailPanel renders full content for columns whose values are >= 100 chars
+func (m *Model) renderDetailPanel(b *strings.Builder) {
+	cursor := m.table.Cursor()
+	offset := m.currentPage * pageSize
+	rowIdx := offset + cursor
+	if rowIdx >= len(m.filteredRows) {
+		return
+	}
+	rowData := m.filteredRows[rowIdx]
+	visibleFields, _, _ := m.visibleSchemaFields()
+
+	type longEntry struct {
+		name string
+		val  string
+	}
+	var entries []longEntry
+	for _, field := range visibleFields {
+		val := reader.FormatValue(field, rowData[field.InName])
+		if len(val) >= 100 {
+			entries = append(entries, longEntry{field.Name, val})
+		}
+	}
+	if len(entries) == 0 {
+		return
+	}
+
+	wrapWidth := min(m.termWidth-6, 120)
+	if wrapWidth < 20 {
+		wrapWidth = 20
+	}
+
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	panelStyle := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("63")).
+		Padding(0, 1).
+		Width(wrapWidth + 2)
+
+	var parts []string
+	for _, e := range entries {
+		wrapped := wordWrap(e.val, wrapWidth)
+		parts = append(parts, labelStyle.Render(e.name+":")+"\n"+wrapped)
+	}
+	b.WriteString(panelStyle.Render(strings.Join(parts, "\n\n")))
+	b.WriteString("\n\n")
+}
+
 // View renders the UI
 func (m *Model) View() string {
 	if !m.ready {
@@ -647,6 +704,11 @@ func (m *Model) View() string {
 	b.WriteString(tv)
 	b.WriteString("\n\n")
 
+	// Detail panel: vertically show long-content columns for the selected row
+	if m.expanded && m.mode == dataView {
+		m.renderDetailPanel(&b)
+	}
+
 	// Input fields (when in input mode)
 	switch m.inputMode {
 	case inputSearch:
@@ -687,7 +749,11 @@ func (m *Model) View() string {
 		if m.searchQuery != "" || len(m.filters) > 0 {
 			help = append(help, "c: clear")
 		}
-		help = append(help, "t: toggle truncate")
+		if m.expanded {
+			help = append(help, "t: collapse")
+		} else {
+			help = append(help, "t: expand")
+		}
 	}
 
 	help = append(help, "tab: toggle view", "q: quit")
@@ -695,4 +761,24 @@ func (m *Model) View() string {
 	b.WriteString(helpStyle.Render(strings.Join(help, " • ")))
 
 	return b.String()
+}
+
+// wordWrap wraps text at word boundaries to fit within the given width
+func wordWrap(text string, width int) string {
+	if width <= 0 || len(text) <= width {
+		return text
+	}
+	var lines []string
+	for len(text) > width {
+		pos := strings.LastIndex(text[:width], " ")
+		if pos <= 0 {
+			pos = width
+		}
+		lines = append(lines, text[:pos])
+		text = strings.TrimLeft(text[pos:], " ")
+	}
+	if len(text) > 0 {
+		lines = append(lines, text)
+	}
+	return strings.Join(lines, "\n")
 }
