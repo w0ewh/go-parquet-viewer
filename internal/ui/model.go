@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	pageSize = 20 // Number of rows per page
+	pageSize        = 20 // Number of rows per page
+	defaultColWidth = 15 // Default column width
 )
 
 type viewMode int
@@ -49,10 +50,11 @@ type Model struct {
 	filePath      string
 	termWidth     int
 	termHeight    int
+	colWidth      int
 
 	// Search and filter state
-	allRows      []map[string]any
-	filteredRows []map[string]any
+	allRows      []map[string]string
+	filteredRows []map[string]string
 	searchInput  textinput.Model
 	filterInput  textinput.Model
 	searchQuery  string
@@ -65,17 +67,18 @@ type Model struct {
 
 // keyMap defines keyboard shortcuts
 type keyMap struct {
-	Up         key.Binding
-	Down       key.Binding
-	NextPage   key.Binding
-	PrevPage   key.Binding
-	ColRight   key.Binding
-	ColLeft    key.Binding
-	Toggle     key.Binding
-	Search     key.Binding
-	Filter     key.Binding
-	ClearQuery key.Binding
-	Quit       key.Binding
+	Up             key.Binding
+	Down           key.Binding
+	NextPage       key.Binding
+	PrevPage       key.Binding
+	ColRight       key.Binding
+	ColLeft        key.Binding
+	Toggle         key.Binding
+	Search         key.Binding
+	Filter         key.Binding
+	TruncateToggle key.Binding
+	ClearQuery     key.Binding
+	Quit           key.Binding
 }
 
 var keys = keyMap{
@@ -114,6 +117,10 @@ var keys = keyMap{
 	Filter: key.NewBinding(
 		key.WithKeys("f"),
 		key.WithHelp("f", "filter"),
+	),
+	TruncateToggle: key.NewBinding(
+		key.WithKeys("t"),
+		key.WithHelp("t", "toggle truncate"),
 	),
 	ClearQuery: key.NewBinding(
 		key.WithKeys("c"),
@@ -173,6 +180,7 @@ func NewModel(filePath string) (*Model, error) {
 		searchQuery:   "",
 		filters:       []columnFilter{},
 		inputMode:     inputNone,
+		colWidth:      defaultColWidth,
 	}
 
 	// Initialize table
@@ -313,6 +321,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.updateTable()
 			}
 			return m, nil
+
+		case key.Matches(msg, keys.TruncateToggle):
+			if m.mode == dataView {
+				// Toggle truncate mode for all columns
+				for i := range m.table.Columns() {
+					col := m.table.Columns()[i]
+					if col.Width > 0 {
+						if col.Width > m.colWidth {
+							col.Width = m.colWidth
+						} else {
+							col.Width = m.colWidth * 2
+						}
+						// m.table.SetColumns(i, col)
+					}
+				}
+				m.updateTable()
+			}
+			return m, nil
 		}
 	}
 
@@ -341,17 +367,15 @@ func (m *Model) buildSchemaTable() {
 	}
 
 	rows := []table.Row{}
-	for i, field := range m.parquetReader.Schema {
-		// logicalType := field.ConvertedType
-		// if logicalType == "" {
-		// 	logicalType = "-"
-		// }
+	rowNum := 1
+	for _, field := range m.parquetReader.Schema {
 		rows = append(rows, table.Row{
-			fmt.Sprintf("%d", i+1),
+			fmt.Sprintf("%d", rowNum),
 			field.Name,
 			field.Type.String(),
 			string(field.ConvertedType),
 		})
+		rowNum++
 	}
 
 	m.table = table.New(
@@ -378,7 +402,7 @@ func (m *Model) buildDataTable() {
 	for _, field := range visibleFields {
 		columns = append(columns, table.Column{
 			Title: field.Name,
-			Width: 15,
+			Width: m.colWidth,
 		})
 	}
 
@@ -386,7 +410,7 @@ func (m *Model) buildDataTable() {
 	offset := m.currentPage * pageSize
 	endIdx := min(offset+pageSize, len(m.filteredRows))
 
-	var data []map[string]any
+	var data []map[string]string
 	if offset < len(m.filteredRows) {
 		data = m.filteredRows[offset:endIdx]
 	}
@@ -432,7 +456,7 @@ func (m *Model) visibleSchemaFields() ([]reader.SchemaField, int, int) {
 	}
 
 	// Determine how many columns fit: available width minus # col (6) minus borders
-	colWidth := 15
+	colWidth := m.colWidth
 	availWidth := m.termWidth - 6 - 4 // 4 for outer borders/padding
 	if availWidth <= 0 {
 		availWidth = colWidth * 3 // fallback when size not yet known
@@ -458,7 +482,7 @@ func (m *Model) applyFilters() {
 
 	// Apply column filters
 	for _, filter := range m.filters {
-		filtered := make([]map[string]any, 0)
+		filtered := make([]map[string]string, 0)
 		filterValueLower := strings.ToLower(filter.Value)
 
 		// Resolve the InName for the column the user typed (display name)
@@ -476,11 +500,7 @@ func (m *Model) applyFilters() {
 
 		for _, row := range m.filteredRows {
 			if val, ok := row[matchField.InName]; ok {
-				formattedVal := reader.FormatValue(*matchField, val)
-				if formattedVal == "" {
-					formattedVal = fmt.Sprintf("%v", val)
-				}
-				if strings.Contains(strings.ToLower(formattedVal), filterValueLower) {
+				if strings.Contains(strings.ToLower(val), filterValueLower) {
 					filtered = append(filtered, row)
 				}
 			}
@@ -491,14 +511,13 @@ func (m *Model) applyFilters() {
 	// Apply search query (searches all columns)
 	if m.searchQuery != "" {
 		searchLower := strings.ToLower(m.searchQuery)
-		filtered := make([]map[string]any, 0)
+		filtered := make([]map[string]string, 0)
 
 		for _, row := range m.filteredRows {
 			match := false
 			for _, field := range m.parquetReader.Schema {
 				val := row[field.InName]
-				formattedVal := reader.FormatValue(field, val)
-				if strings.Contains(strings.ToLower(formattedVal), searchLower) {
+				if strings.Contains(strings.ToLower(val), searchLower) {
 					match = true
 					break
 				}
@@ -668,6 +687,7 @@ func (m *Model) View() string {
 		if m.searchQuery != "" || len(m.filters) > 0 {
 			help = append(help, "c: clear")
 		}
+		help = append(help, "t: toggle truncate")
 	}
 
 	help = append(help, "tab: toggle view", "q: quit")

@@ -35,6 +35,7 @@ type ParquetReader struct {
 	NumRows    int64
 	NumColumns int
 	Schema     []SchemaField
+	schemaMap  map[string]SchemaField // Map of internal column names to schema fields for quick lookup
 }
 
 // SchemaField represents a field in the parquet schema
@@ -101,7 +102,7 @@ func NewParquetReader(filePath string) (*ParquetReader, error) {
 	}
 
 	// Extract schema information
-	schema := extractSchema(pr)
+	schema, schemaMap := extractSchema(pr)
 
 	return &ParquetReader{
 		filePath:   filePath,
@@ -110,13 +111,15 @@ func NewParquetReader(filePath string) (*ParquetReader, error) {
 		NumRows:    pr.GetNumRows(),
 		NumColumns: len(schema),
 		Schema:     schema,
+		schemaMap:  schemaMap,
 	}, nil
 }
 
 // extractSchema extracts schema fields from the parquet reader
-func extractSchema(pr *reader.ParquetReader) []SchemaField {
+func extractSchema(pr *reader.ParquetReader) ([]SchemaField, map[string]SchemaField) {
 	schemaHandler := pr.SchemaHandler
 	fields := []SchemaField{}
+	schemaMap := make(map[string]SchemaField)
 
 	for _, item := range schemaHandler.SchemaElements {
 		if item.GetNumChildren() == 0 { // Leaf nodes only
@@ -167,22 +170,24 @@ func extractSchema(pr *reader.ParquetReader) []SchemaField {
 				case parquet.ConvertedType_TIME_MICROS:
 					field.ConvertedType = ConvertedType_TIME_MICROS
 				}
-			}
-			if field.Type == parquet.Type_INT96 && field.ConvertedType == "" {
-				field.ConvertedType = ConvertedType_INT96_TIMESTAMP
+
+				if field.Type == parquet.Type_INT96 {
+					field.ConvertedType = ConvertedType_INT96_TIMESTAMP
+				}
 			}
 
 			fields = append(fields, field)
+			schemaMap[field.Name] = field
 		}
 	}
 
-	return fields
+	return fields, schemaMap
 }
 
 // ReadRows reads a chunk of rows starting from offset
-func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error) {
+func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]string, error) {
 	if offset >= pr.NumRows {
-		return []map[string]any{}, nil
+		return []map[string]string{}, nil
 	}
 
 	// Calculate actual number of rows to read
@@ -208,12 +213,12 @@ func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error)
 	// Only process the rows from offset onwards
 	startIdx := int(offset)
 	if startIdx >= len(interfaces) {
-		return []map[string]any{}, nil
+		return []map[string]string{}, nil
 	}
 
-	rows := make([]map[string]any, 0, len(interfaces)-startIdx)
+	rows := make([]map[string]string, 0, len(interfaces)-startIdx)
 	for _, iface := range interfaces[startIdx:] {
-		rowMap := make(map[string]any)
+		rowMap := make(map[string]string)
 
 		// Use reflection to convert struct to map
 		if iface != nil {
@@ -248,7 +253,7 @@ func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error)
 					value = nil
 				}
 
-				rowMap[fieldName] = value
+				rowMap[fieldName] = FormatValue(pr.schemaMap[fieldName], value)
 			}
 		}
 
@@ -259,7 +264,7 @@ func (pr *ParquetReader) ReadRows(offset, limit int64) ([]map[string]any, error)
 }
 
 // ReadAllRows reads all rows from the parquet file into memory
-func (pr *ParquetReader) ReadAllRows() ([]map[string]any, error) {
+func (pr *ParquetReader) ReadAllRows() ([]map[string]string, error) {
 	return pr.ReadRows(0, pr.NumRows)
 }
 
