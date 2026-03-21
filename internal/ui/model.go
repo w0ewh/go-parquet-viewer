@@ -22,6 +22,7 @@ type viewMode int
 const (
 	schemaView viewMode = iota
 	dataView
+	columnSelectView
 )
 
 type inputMode int
@@ -66,6 +67,10 @@ type Model struct {
 
 	// Expanded view state
 	expanded bool
+
+	// Column selection
+	selectedCols    map[string]bool
+	colSelectCursor int
 }
 
 // keyMap defines keyboard shortcuts
@@ -81,6 +86,7 @@ type keyMap struct {
 	Filter         key.Binding
 	TruncateToggle key.Binding
 	ClearQuery     key.Binding
+	ColSelect      key.Binding
 	Quit           key.Binding
 }
 
@@ -129,6 +135,10 @@ var keys = keyMap{
 		key.WithKeys("c"),
 		key.WithHelp("c", "clear filters"),
 	),
+	ColSelect: key.NewBinding(
+		key.WithKeys("C"),
+		key.WithHelp("C", "select columns"),
+	),
 	Quit: key.NewBinding(
 		key.WithKeys("q", "ctrl+c"),
 		key.WithHelp("q", "quit"),
@@ -169,25 +179,30 @@ func NewModel(filePath string) (*Model, error) {
 	filterInput.CharLimit = 100
 	filterInput.Width = 50
 
-	m := &Model{
-		parquetReader: pr,
-		currentPage:   0,
-		totalPages:    totalPages,
-		mode:          dataView,
-		ready:         true,
-		filePath:      filePath,
-		allRows:       allRows,
-		filteredRows:  allRows,
-		searchInput:   searchInput,
-		filterInput:   filterInput,
-		searchQuery:   "",
-		filters:       []columnFilter{},
-		inputMode:     inputNone,
-		colWidth:      defaultColWidth,
+	// Initialize column selection — all selected by default
+	selectedCols := make(map[string]bool, len(pr.Schema))
+	for _, f := range pr.Schema {
+		selectedCols[f.InName] = true
 	}
 
-	// Initialize table
-	m.updateTable()
+	m := &Model{
+		parquetReader:   pr,
+		currentPage:     0,
+		totalPages:      totalPages,
+		mode:            columnSelectView,
+		ready:           true,
+		filePath:        filePath,
+		allRows:         allRows,
+		filteredRows:    allRows,
+		searchInput:     searchInput,
+		filterInput:     filterInput,
+		searchQuery:     "",
+		filters:         []columnFilter{},
+		inputMode:       inputNone,
+		colWidth:        defaultColWidth,
+		selectedCols:    selectedCols,
+		colSelectCursor: 0,
+	}
 
 	return m, nil
 }
@@ -209,10 +224,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.updateTableSize(msg.Width, msg.Height)
-		m.updateTable()
+		if m.mode != columnSelectView {
+			m.updateTable()
+		}
 		return m, nil
 
 	case tea.KeyMsg:
+		// Column selection mode has its own handler
+		if m.mode == columnSelectView {
+			return m.updateColumnSelect(msg)
+		}
+
 		// Handle input mode (search/filter)
 		if m.inputMode != inputNone {
 			switch msg.String() {
@@ -286,7 +308,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case key.Matches(msg, keys.ColRight):
 			if m.mode == dataView {
-				maxOffset := max(0, len(m.parquetReader.Schema)-1)
+				maxOffset := max(0, len(m.selectedSchema())-1)
 				if m.colOffset < maxOffset {
 					m.colOffset++
 					m.updateTable()
@@ -299,6 +321,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.colOffset--
 				m.updateTable()
 			}
+			return m, nil
+
+		case key.Matches(msg, keys.ColSelect):
+			m.mode = columnSelectView
 			return m, nil
 
 		case key.Matches(msg, keys.Toggle):
@@ -349,6 +375,17 @@ func (m *Model) updateTable() {
 	}
 }
 
+// selectedSchema returns schema fields filtered to only those the user has selected.
+func (m *Model) selectedSchema() []reader.SchemaField {
+	var fields []reader.SchemaField
+	for _, f := range m.parquetReader.Schema {
+		if m.selectedCols[f.InName] {
+			fields = append(fields, f)
+		}
+	}
+	return fields
+}
+
 // buildSchemaTable builds the schema view table
 func (m *Model) buildSchemaTable() {
 	columns := []table.Column{
@@ -360,7 +397,7 @@ func (m *Model) buildSchemaTable() {
 
 	rows := []table.Row{}
 	rowNum := 1
-	for _, field := range m.parquetReader.Schema {
+	for _, field := range m.selectedSchema() {
 		rows = append(rows, table.Row{
 			fmt.Sprintf("%d", rowNum),
 			field.Name,
@@ -454,7 +491,7 @@ func (m *Model) buildDataTable() {
 
 // visibleSchemaFields returns the subset of schema fields visible given colOffset and terminal width.
 func (m *Model) visibleSchemaFields() ([]reader.SchemaField, int, int) {
-	schema := m.parquetReader.Schema
+	schema := m.selectedSchema()
 	total := len(schema)
 	if total == 0 {
 		return nil, 0, 0
@@ -612,11 +649,7 @@ func (m *Model) renderDetailPanel(b *strings.Builder) {
 		return
 	}
 
-	wrapWidth := min(m.termWidth-6, 120)
-	if wrapWidth < 20 {
-		wrapWidth = 20
-	}
-
+	wrapWidth := max(min(m.termWidth-6, 120), 20)
 	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
 	panelStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -633,10 +666,165 @@ func (m *Model) renderDetailPanel(b *strings.Builder) {
 	b.WriteString("\n\n")
 }
 
+// updateColumnSelect handles key events in column selection mode.
+func (m *Model) updateColumnSelect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	schema := m.parquetReader.Schema
+	switch msg.String() {
+	case "up", "k":
+		if m.colSelectCursor > 0 {
+			m.colSelectCursor--
+		}
+	case "down", "j":
+		if m.colSelectCursor < len(schema)-1 {
+			m.colSelectCursor++
+		}
+	case " ":
+		field := schema[m.colSelectCursor]
+		m.selectedCols[field.InName] = !m.selectedCols[field.InName]
+	case "a":
+		allSelected := true
+		for _, f := range schema {
+			if !m.selectedCols[f.InName] {
+				allSelected = false
+				break
+			}
+		}
+		for _, f := range schema {
+			m.selectedCols[f.InName] = !allSelected
+		}
+	case "enter":
+		if m.countSelected() > 0 {
+			m.colOffset = 0
+			m.mode = dataView
+			m.updateTable()
+		}
+	case "esc":
+		if m.countSelected() > 0 {
+			m.mode = dataView
+		}
+	case "q", "ctrl+c":
+		m.Close()
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+// countSelected returns the number of currently selected columns.
+func (m *Model) countSelected() int {
+	n := 0
+	for _, v := range m.selectedCols {
+		if v {
+			n++
+		}
+	}
+	return n
+}
+
+// viewColumnSelect renders the column selection screen.
+func (m *Model) viewColumnSelect() string {
+	var b strings.Builder
+
+	titleStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Padding(0, 1)
+
+	fileInfo, _ := m.parquetReader.GetFileInfo()
+	b.WriteString(titleStyle.Render("Parquet Viewer — Select Columns"))
+	b.WriteString("\n")
+	b.WriteString(fileInfo)
+	b.WriteString("\n\n")
+
+	schema := m.parquetReader.Schema
+
+	// Determine visible window so list doesn't overflow the terminal
+	viewHeight := m.termHeight - 10
+	if viewHeight < 5 {
+		viewHeight = 5
+	}
+	if viewHeight > len(schema) {
+		viewHeight = len(schema)
+	}
+	start := m.colSelectCursor - viewHeight/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + viewHeight
+	if end > len(schema) {
+		end = len(schema)
+		start = max(0, end-viewHeight)
+	}
+
+	cursorStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57"))
+	normalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	checkedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("82"))
+	uncheckedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	typeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+
+	if start > 0 {
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(fmt.Sprintf("  ▲ %d more above", start)))
+		b.WriteString("\n")
+	}
+
+	for i := start; i < end; i++ {
+		field := schema[i]
+		var check string
+		if m.selectedCols[field.InName] {
+			check = checkedStyle.Render("[✓]")
+		} else {
+			check = uncheckedStyle.Render("[ ]")
+		}
+		typeInfo := typeStyle.Render(field.Type.String())
+		if field.ConvertedType != "" {
+			typeInfo = typeStyle.Render(field.Type.String() + " / " + string(field.ConvertedType))
+		}
+		var line string
+		if i == m.colSelectCursor {
+			checkStr := "[ ]"
+			if m.selectedCols[field.InName] {
+				checkStr = "[✓]"
+			}
+			line = cursorStyle.Render(fmt.Sprintf(" %s %-30s  %s", checkStr, field.Name, field.Type.String()))
+		} else {
+			if m.selectedCols[field.InName] {
+				line = normalStyle.Render(" ") + check + normalStyle.Render(fmt.Sprintf(" %-30s  ", field.Name)) + typeInfo
+			} else {
+				line = normalStyle.Render(" ") + check + uncheckedStyle.Render(fmt.Sprintf(" %-30s  ", field.Name)) + typeInfo
+			}
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+
+	if end < len(schema) {
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(fmt.Sprintf("  ▼ %d more below", len(schema)-end)))
+		b.WriteString("\n")
+	}
+
+	b.WriteString("\n")
+	selected := m.countSelected()
+	countStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	b.WriteString(countStyle.Render(fmt.Sprintf("%d of %d columns selected", selected, len(schema))))
+	b.WriteString("\n\n")
+
+	helpStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	enterHint := "enter: open"
+	if selected == 0 {
+		enterHint = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Render("select at least 1 column")
+	}
+	b.WriteString(helpStyle.Render("↑/↓: navigate • space: toggle • a: all/none • ") + enterHint + helpStyle.Render(" • q: quit"))
+
+	return b.String()
+}
+
 // View renders the UI
 func (m *Model) View() string {
 	if !m.ready {
 		return "Loading..."
+	}
+
+	if m.mode == columnSelectView {
+		return m.viewColumnSelect()
 	}
 
 	if m.err != nil {
@@ -670,7 +858,7 @@ func (m *Model) View() string {
 			pageInfo += fmt.Sprintf(" (%d of %d rows)", len(m.filteredRows), len(m.allRows))
 		}
 		_, colStart, colEnd := m.visibleSchemaFields()
-		totalCols := len(m.parquetReader.Schema)
+		totalCols := len(m.selectedSchema())
 		if totalCols > 0 && colEnd < totalCols {
 			pageInfo += fmt.Sprintf(" | cols %d-%d of %d", colStart, colEnd, totalCols)
 		} else if totalCols > 0 && colStart > 1 {
@@ -739,9 +927,9 @@ func (m *Model) View() string {
 
 	if m.mode == dataView {
 		help = append(help, "←/→: page")
-		if len(m.parquetReader.Schema) > 1 {
+		if len(m.selectedSchema()) > 1 {
 			_, colStart, colEnd := m.visibleSchemaFields()
-			if colEnd-colStart+1 < len(m.parquetReader.Schema) {
+			if colEnd-colStart+1 < len(m.selectedSchema()) {
 				help = append(help, "[/]: scroll cols")
 			}
 		}
@@ -754,6 +942,7 @@ func (m *Model) View() string {
 		} else {
 			help = append(help, "t: expand")
 		}
+		help = append(help, "C: select cols")
 	}
 
 	help = append(help, "tab: toggle view", "q: quit")
